@@ -111,6 +111,58 @@ python scripts/migrate_add_socrata_id.py
 python scripts/apply_mvp_schema.py
 ```
 
+### TABC Pending Applications (Pre-Opening Leads)
+```bash
+# Initial setup: Apply core TABC schema
+python scripts/apply_tabc_schema.py
+
+# Load recent TABC applications (last 90 days)
+python scripts/load_tabc_applications.py --days-back 90 --refresh-views
+
+# Daily incremental load (recommended for scheduling)
+python scripts/load_tabc_applications.py --days-back 7 --refresh-views
+
+# Historical backfill (180 days for complete pipeline)
+python scripts/load_tabc_applications.py --days-back 180
+
+# Load specific counties only
+python scripts/load_tabc_applications.py --counties TRAVIS,WILLIAMSON
+
+# Test raw loading only (skip enrichment)
+python scripts/load_tabc_applications.py --days-back 30 --skip-enrichment
+
+# View TABC prospects in unified view
+SELECT * FROM app.cre_prospects
+WHERE signal_type = 'tabc_pending'
+ORDER BY lead_score DESC LIMIT 20;
+
+# Check scoring distribution by tier
+SELECT prospect_tier, COUNT(*) as count,
+       ROUND(AVG(total_prospect_score), 2) as avg_score,
+       ROUND(AVG(license_type_score), 2) as avg_license,
+       ROUND(AVG(recency_score), 2) as avg_recency,
+       ROUND(AVG(market_heat_score), 2) as avg_market
+FROM core.tabc_prospects
+GROUP BY prospect_tier ORDER BY prospect_tier;
+
+# Analyze TABC trends by county and license type
+SELECT county, license_category, COUNT(*),
+       AVG(total_prospect_score) as avg_score
+FROM core.tabc_prospects
+WHERE submission_date >= CURRENT_DATE - INTERVAL '6 months'
+GROUP BY county, license_category
+ORDER BY county, COUNT(*) DESC;
+
+# High-value prospects in Travis County
+SELECT trade_name, city, license_category,
+       days_since_submission, total_prospect_score, prospect_tier
+FROM core.tabc_prospects
+WHERE county = 'TRAVIS'
+  AND prospect_tier IN ('A', 'B')
+  AND submission_date >= CURRENT_DATE - INTERVAL '90 days'
+ORDER BY total_prospect_score DESC;
+```
+
 ### Lead Processing & Routing
 ```bash
 # Import leads from Texas Open Data Portal

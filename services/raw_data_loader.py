@@ -714,7 +714,8 @@ class RawDataLoader:
             batch_params = []
             for app in batch:
                 # Extract socrata_id from application dict
-                socrata_id = app.get("socrata_id") or app.get(":id") or app.get("id")
+                # TABC API doesn't always return :id, so use applicationid as fallback
+                socrata_id = app.get("socrata_id") or app.get(":id") or app.get("id") or app.get("applicationid")
 
                 batch_params.append((
                     socrata_id,

@@ -5,7 +5,9 @@
       "Bash(python -c:*)",
       "Bash(python scripts/refresh_views.py:*)",
       "Bash(python scripts/analyze_duplicates.py:*)",
-      "Bash(python scripts/check_remaining_dupes.py:*)"
+      "Bash(python scripts/check_remaining_dupes.py:*)",
+      "Bash(git commit:*)",
+      "Bash(test:*)"
     ],
     "defaultMode": "bypassPermissions"
   }

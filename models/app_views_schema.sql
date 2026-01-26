@@ -31,6 +31,7 @@ CREATE MATERIALIZED VIEW app.cre_prospects AS
 WITH
 
 -- Signal 1: TABC Pending Applications (60-180 day lead time)
+-- NOW PULLS FROM core.tabc_prospects with component-based scoring
 tabc_pending AS (
     SELECT
         'tabc_pending' AS signal_type,
@@ -43,22 +44,22 @@ tabc_pending AS (
         tabc.zip AS location_zip,
         tabc.submission_date,
         NULL::DATE AS opening_date,
-        CURRENT_DATE - tabc.submission_date AS days_since_submission,
+        tabc.days_since_submission,
         NULL::INTEGER AS days_to_opening,
-        tabc.license_type AS property_type_target,
+        tabc.license_category AS property_type_target,  -- restaurant_full, restaurant_beer_wine, package_store
         NULL::TEXT AS naics_code,
-        80 AS base_score,  -- High urgency, pre-opening signal
-        'A' AS prospect_tier,
+        tabc.total_prospect_score AS base_score,  -- Component-based score (0-45)
+        tabc.prospect_tier,  -- A/B/C tier from core layer
         NULL::TEXT AS taxpayer_number,
         NULL::TEXT AS outlet_number,
         NULL::DECIMAL AS total_receipts,
         NULL::DECIMAL AS yoy_growth,
         NULL::INTEGER AS total_outlets,
         NULL::INTEGER AS recent_outlets
-    FROM raw.tabc_pending_applications tabc
-    WHERE tabc.application_status IN ('Received', 'Pending – In Review', 'Pending - In Review')
+    FROM core.tabc_prospects tabc
+    WHERE (tabc.application_status = 'Received' OR tabc.application_status LIKE 'Pending%')
       AND tabc.submission_date >= CURRENT_DATE - INTERVAL '180 days'
-      AND tabc.county IN ('227', '246', '105', '014', '027')  -- County codes: TRAVIS, WILLIAMSON, HAYS, BELL, BURNET
+      AND tabc.total_prospect_score >= 15  -- Minimum threshold for inclusion
 ),
 
 -- Signal 2: Pre-Opening (Future First Sales Date from sales tax permits)

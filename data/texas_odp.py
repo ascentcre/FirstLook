@@ -1080,7 +1080,8 @@ class TexasOpenDataClient:
         # Build WHERE clause (county field is 'county', not code-based)
         where_parts = [f"submission_date >= '{start_date}'"]
         if counties:
-            county_list = "', '".join(counties)
+            # IMPORTANT: Convert to title case (Travis not TRAVIS) - API is case-sensitive
+            county_list = "', '".join(c.title() for c in counties)
             where_parts.append(f"county IN ('{county_list}')")
         # Filter for active/pending applications (simplified to avoid encoding issues)
         # Note: Removed complex status filter due to API encoding issues with special characters
