@@ -59,6 +59,46 @@ python scripts/backfill_raw_data.py --data-type all --start-year 2015
 python scripts/backfill_raw_data.py --data-type beverage --start-year 2020
 ```
 
+### Economic Data & Commercial Lag Index
+```bash
+# Initial setup: Apply economic data schema
+python scripts/apply_economic_schema.py
+
+# Load economic data for recent months (recommended: 12-24 months)
+python scripts/load_economic_data.py --months-back 12
+
+# Load with specific date range
+python scripts/load_economic_data.py --start-date 2024-01-01 --end-date 2024-12-31
+
+# Skip specific data sources if needed
+python scripts/load_economic_data.py --months-back 12 --skip-census
+python scripts/load_economic_data.py --months-back 12 --skip-fred --skip-bls
+
+# Historical backfill (2015-present, yearly chunks)
+python scripts/backfill_economic_data.py --start-year 2020
+python scripts/backfill_economic_data.py --start-year 2015 --end-year 2024
+
+# Recalculate Commercial Lag Index from existing raw data
+python scripts/calculate_commercial_lag_index.py --months-back 24
+python scripts/calculate_commercial_lag_index.py --county TRAVIS --months-back 12
+python scripts/calculate_commercial_lag_index.py --link-leads --refresh-dashboard
+
+# View market conditions (SQL queries)
+# High-opportunity markets (CLI >= 5.0)
+SELECT * FROM app.market_dashboard
+WHERE high_opportunity_flag = true
+ORDER BY cli_3month_avg DESC;
+
+# Market indicators by county
+SELECT * FROM core.market_indicators
+WHERE county_name = 'TRAVIS'
+ORDER BY report_month DESC LIMIT 12;
+
+# Leads with economic context
+SELECT * FROM core.economic_signals
+ORDER BY market_heat_score DESC LIMIT 20;
+```
+
 ### Database Migrations
 ```bash
 # Apply raw schema (creates raw.* tables)
@@ -135,19 +175,25 @@ See [docs/DEDUPLICATION_GUIDE.md](docs/DEDUPLICATION_GUIDE.md) for detailed info
 FirstLook uses a **layered ETL pipeline** with three distinct schemas:
 
 ```
-Texas Open Data Portal (Socrata API)
+Texas Open Data Portal (Socrata API) + Economic Data APIs (Census, FRED, BLS)
     ↓
 raw.* schema (Load Layer - immutable, idempotent)
     ├── raw.sales_tax_permits
     ├── raw.beverage_receipts
-    └── raw.franchise_tax_status
+    ├── raw.franchise_tax_status
+    ├── raw.census_building_permits
+    ├── raw.fred_economic_indicators
+    └── raw.bls_employment_data
     ↓
 core.* schema (Transformation/Enrichment Layer)
     ├── sales_tax_permits (scored, statuses, enhancements)
-    └── mixed_beverage_receipts (revenue analytics)
+    ├── mixed_beverage_receipts (revenue analytics)
+    ├── market_indicators (Commercial Lag Index by county/month)
+    └── economic_signals (links permits to market conditions)
     ↓
 app.* schema (Application Layer - materialized views)
     ├── daily_call_list (read-only for frontend)
+    ├── market_dashboard (CLI trends, high-opportunity markets)
     └── call_log (user interactions for learning loop)
 ```
 
@@ -160,7 +206,9 @@ The `services/` directory contains core business logic:
 | Service | Purpose | Key Methods |
 |---------|---------|------------|
 | **RawDataLoader** | ETL into raw.* schema | `load_sales_tax_permits()`, `load_beverage_receipts()` |
+| **EconomicDataLoader** | ETL for economic data | `load_building_permits()`, `load_fred_indicators()`, `load_bls_employment()` |
 | **LeadDetector** | Transforms raw → core, detects patterns | `process_sales_tax_permits()`, `detect_expansions()`, `calculate_revenue_analytics()` |
+| **EconomicCalculator** | Calculates CLI and market indicators | `calculate_market_indicators()`, `link_economic_signals_to_leads()` |
 | **LeadScorer** | Calculates lead quality (0-100) | `calculate_score()`, `determine_status()` |
 | **PipelineRouter** | Routes to HubSpot pipelines | `determine_pipeline()`, `route_leads()` |
 | **HubSpotExporter** | Syncs to HubSpot CRM | `sync_leads_to_hubspot()`, `create_or_update_deal()` |
@@ -169,12 +217,15 @@ The `services/` directory contains core business logic:
 
 Leads are scored based on multiple signals:
 
-- **Time Urgency (0-30 pts)**: Closer to opening date = higher score
-  - Formula: `30 - min(days_until_opening / 3, 30)`
+- **Time Urgency (0-25 pts)**: Closer to opening date = higher score
+  - Formula: `25 - min(days_until_opening / 3.6, 25)`
   - Golden Window is 30-90 days before opening
 - **Property Type (5-20 pts)**: Retail (20) > Office/Medical (15) > Industrial (10)
-- **Revenue Potential (0-20 pts)**: Based on beverage receipts if available
-  - Formula: `min(monthly_revenue / $10,000, 1) * 20`
+- **Revenue Potential (0-15 pts)**: Based on beverage receipts if available
+  - Formula: `min(monthly_revenue / $10,000, 1) * 15`
+- **Market Heat (0-15 pts)**: Economic opportunity from Commercial Lag Index
+  - Composite score based on CLI percentile, CLI absolute value, and employment growth
+  - High CLI indicates residential construction outpacing commercial (future demand)
 - **Tenant Status (0-15 pts)**: Confirmed tenant (15), Unknown (5), Owner (0)
 - **Expansion Signal (0-10 pts)**: Multi-unit operators get bonus points
 - **Home-Based (0-5 pts)**: Service businesses in residential areas
@@ -326,6 +377,11 @@ DATABASE_URL=postgresql://user:password@host:port/database
 # Texas Open Data Portal
 TEXAS_ODP_APP_TOKEN=your_app_token_here  # Optional but recommended
 
+# Economic Data APIs
+CENSUS_API_KEY=your_census_api_key_here
+FRED_API_KEY=your_fred_api_key_here
+BLS_API_KEY=your_bls_api_key_here  # Optional but increases rate limits
+
 # HubSpot (for CRM sync)
 HUBSPOT_API_KEY=your_hubspot_api_key_here
 
@@ -335,6 +391,10 @@ TARGET_COUNTIES=TRAVIS,WILLIAMSON,HAYS
 # Lead Scoring Thresholds
 MIN_LEAD_SCORE=30  # Minimum score for processing
 HUBSPOT_SYNC_MIN_SCORE=60  # Minimum score for HubSpot sync
+
+# Economic Data Configuration
+ECONOMIC_DATA_LOOKBACK_MONTHS=24  # Default: 24 months
+CLI_HIGH_THRESHOLD=5.0  # CLI >= 5.0 indicates high opportunity
 ```
 
 ## Data Sources & API Endpoints
@@ -345,6 +405,26 @@ HUBSPOT_SYNC_MIN_SCORE=60  # Minimum score for HubSpot sync
 - **Franchise Tax Status**: `https://data.texas.gov/resource/9cir-efmm.json`
 
 **API Limits**: 1000 records per request, rate limits apply (app token recommended)
+
+### Economic Data APIs
+
+**Census Building Permits API**
+- **Endpoint**: `https://api.census.gov/data`
+- **Dataset**: Building Permits Survey (BPS)
+- **Rate Limits**: 500 requests/day
+- **Note**: County-level permit data has limited availability. Consider supplementing with local data sources or state-level estimates.
+
+**FRED (Federal Reserve Economic Data)**
+- **Endpoint**: `https://api.stlouisfed.org/fred`
+- **Series Tracked**: Austin MSA GDP, unemployment rates, Texas housing permits, median home prices
+- **Rate Limits**: 120 requests/minute
+- **Documentation**: https://fred.stlouisfed.org/docs/api/fred/
+
+**BLS (Bureau of Labor Statistics)**
+- **Endpoint**: `https://api.bls.gov/publicAPI/v2`
+- **Series Tracked**: County employment levels, unemployment rates by MSA
+- **Rate Limits**: 500 requests/day (STRICT - use yearly fetches, not monthly)
+- **Documentation**: https://www.bls.gov/developers/
 
 ### HubSpot CRM
 - **API Version**: v3

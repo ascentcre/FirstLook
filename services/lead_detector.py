@@ -40,6 +40,40 @@ class LeadDetector:
             print("No valid permits to process")
             return 0
 
+        # Pre-fetch economic signals for batch performance
+        permit_keys = [
+            (permit.get("taxpayer_number"), permit.get("outlet_number"))
+            for permit in valid_permits
+            if permit.get("taxpayer_number") and permit.get("outlet_number")
+        ]
+
+        economic_signals = {}
+        if permit_keys:
+            # Build query to fetch economic signals for all permits in batch
+            placeholders = ", ".join([f"(%s, %s)"] * len(permit_keys))
+            economic_query = f"""
+            SELECT
+                taxpayer_number,
+                outlet_number,
+                market_heat_score
+            FROM core.economic_signals
+            WHERE (taxpayer_number, outlet_number) IN ({placeholders})
+            """
+            # Flatten the list of tuples for query parameters
+            params = [item for pair in permit_keys for item in pair]
+
+            try:
+                results = db.execute_query(economic_query, params, fetch=True)
+                # Build lookup dictionary
+                for row in results:
+                    key = (row[0], row[1])  # (taxpayer_number, outlet_number)
+                    economic_signals[key] = row[2]  # market_heat_score
+                if economic_signals:
+                    print(f"  Found economic signals for {len(economic_signals)} permits")
+            except Exception as e:
+                logger.warning(f"Error fetching economic signals: {e}")
+                # Continue without economic signals if lookup fails
+
         insert_query = """
         INSERT INTO sales_tax_permits (
             taxpayer_number, outlet_number, taxpayer_name, outlet_address,
@@ -100,7 +134,11 @@ class LeadDetector:
                 "is_home_based": False,
             }
 
-            lead_score = self.scorer.calculate_score(permit_data)
+            # Look up economic signals for this permit
+            permit_key = (permit.get("taxpayer_number"), permit.get("outlet_number"))
+            market_heat = economic_signals.get(permit_key)
+
+            lead_score = self.scorer.calculate_score(permit_data, market_heat=market_heat)
             status = self.scorer.determine_status(permit_data)
             is_golden_window = (status == "Golden Window")
             is_new_entrant = (permit.get("outlet_number") == "00001")

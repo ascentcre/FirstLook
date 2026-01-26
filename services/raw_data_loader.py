@@ -545,3 +545,329 @@ class RawDataLoader:
 
         return inserted_count
 
+    def load_tdlr_licenses(
+        self,
+        records: List[Dict],
+        source_file: Optional[str] = None
+    ) -> int:
+        """
+        Load TDLR license records into raw.tdlr_licenses.
+
+        Args:
+            records: List of TDLR license dicts from Texas ODP
+            source_file: Optional source file identifier
+
+        Returns:
+            Number of records inserted (excluding duplicates)
+        """
+        if not records:
+            return 0
+
+        inserted_count = 0
+        batch_size = 50  # Smaller batches - each batch gets its own connection
+
+        # Date parsing helper
+        def parse_date(date_str):
+            if not date_str:
+                return None
+            if isinstance(date_str, datetime):
+                return date_str.date()
+            # Try parsing ISO format from Socrata
+            try:
+                return datetime.fromisoformat(str(date_str).replace("Z", "+00:00")).date()
+            except (ValueError, TypeError):
+                # Try YYYY-MM-DD format
+                try:
+                    return datetime.strptime(str(date_str)[:10], "%Y-%m-%d").date()
+                except (ValueError, TypeError):
+                    return None
+
+        # Build INSERT query with ON CONFLICT for idempotent loading
+        insert_query = """
+            INSERT INTO raw.tdlr_licenses (
+                socrata_id, license_number, license_type, license_expiration_date,
+                business_name, business_address, business_city, business_zip,
+                business_county, taxpayer_number, license_status, loaded_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (socrata_id)
+            DO UPDATE SET
+                license_status = EXCLUDED.license_status,
+                license_expiration_date = EXCLUDED.license_expiration_date,
+                loaded_at = EXCLUDED.loaded_at
+        """
+
+        # Process in batches
+        total_batches = (len(records) + batch_size - 1) // batch_size
+        print(f"  Processing {len(records)} records in {total_batches} batches of {batch_size}...")
+
+        for batch_num, batch_start in enumerate(range(0, len(records), batch_size), 1):
+            batch_end = min(batch_start + batch_size, len(records))
+            batch = records[batch_start:batch_end]
+
+            # Prepare batch parameters
+            batch_params = []
+            for record in batch:
+                batch_params.append((
+                    record.get("socrata_id"),
+                    record.get("license_number"),
+                    record.get("license_type"),
+                    parse_date(record.get("license_expiration_date")),
+                    record.get("business_name"),
+                    record.get("business_address"),
+                    record.get("business_city"),
+                    record.get("business_zip"),
+                    record.get("business_county"),
+                    record.get("taxpayer_number"),
+                    record.get("license_status"),
+                    datetime.now()
+                ))
+
+            # Insert batch with separate connection
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    batch_inserted = 0
+                    with db.get_connection() as conn:
+                        cursor = conn.cursor()
+                        try:
+                            for params in batch_params:
+                                cursor.execute(insert_query, params, prepare=False)
+                                if cursor.rowcount > 0:
+                                    batch_inserted += 1
+                            # Context manager commits automatically
+                            inserted_count += batch_inserted
+                            break  # Success - exit retry loop
+                        finally:
+                            cursor.close()
+                except Exception as e:
+                    if attempt < max_retries - 1:
+                        print(f"    Warning: Batch {batch_num}/{total_batches} failed (attempt {attempt + 1}/{max_retries}), retrying...")
+                        continue  # Retry with fresh connection
+                    else:
+                        # Last attempt failed - log and continue to next batch
+                        print(f"    Error: Batch {batch_num}/{total_batches} failed after {max_retries} attempts: {e}")
+                        break  # Move to next batch
+
+            # Progress logging for large datasets
+            if total_batches > 1 and batch_num % 10 == 0:
+                print(f"    Progress: {batch_end}/{len(records)} records processed ({batch_num}/{total_batches} batches)")
+
+        return inserted_count
+
+    def load_tabc_pending_applications(
+        self,
+        applications: List[Dict],
+        source_file: Optional[str] = None
+    ) -> int:
+        """
+        Load TABC pending license applications into raw.tabc_pending_applications.
+
+        Args:
+            applications: List of raw application dictionaries from Texas ODP
+            source_file: Optional source file identifier for tracking
+
+        Returns:
+            Number of records inserted (excluding duplicates)
+        """
+        if not applications:
+            return 0
+
+        inserted_count = 0
+        batch_size = 50  # Smaller batches - each batch gets its own connection
+
+        # Convert date strings to DATE format
+        def parse_date(date_str):
+            if not date_str:
+                return None
+            if isinstance(date_str, datetime):
+                return date_str.date()
+            try:
+                return datetime.strptime(str(date_str)[:10], "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                return None
+
+        # Build INSERT query with ON CONFLICT
+        insert_query = """
+            INSERT INTO raw.tabc_pending_applications (
+                socrata_id, application_id, master_file_id,
+                license_type, application_status,
+                trade_name, owner,
+                address, city, county, zip,
+                submission_date,
+                loaded_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (socrata_id)
+            DO NOTHING
+        """
+
+        # Process in batches to avoid connection timeouts
+        total_batches = (len(applications) + batch_size - 1) // batch_size
+        for batch_num, batch_start in enumerate(range(0, len(applications), batch_size), 1):
+            batch_end = min(batch_start + batch_size, len(applications))
+            batch = applications[batch_start:batch_end]
+
+            # Prepare batch parameters
+            batch_params = []
+            for app in batch:
+                # Extract socrata_id from application dict
+                socrata_id = app.get("socrata_id") or app.get(":id") or app.get("id")
+
+                batch_params.append((
+                    socrata_id,
+                    app.get("application_id") or app.get("applicationid"),
+                    app.get("master_file_id"),
+                    app.get("license_type"),
+                    app.get("application_status") or app.get("applicationstatus"),
+                    app.get("trade_name"),
+                    app.get("owner"),
+                    app.get("address"),
+                    app.get("city"),
+                    app.get("county"),
+                    app.get("zip"),
+                    parse_date(app.get("submission_date")),
+                    datetime.now(),
+                ))
+
+            # Insert batch - each batch gets its own connection
+            batch_inserted = 0
+            max_retries = 3
+
+            for attempt in range(max_retries):
+                try:
+                    with db.get_connection() as conn:
+                        cursor = conn.cursor()
+                        try:
+                            for params in batch_params:
+                                cursor.execute(insert_query, params, prepare=False)
+                                if cursor.rowcount > 0:
+                                    batch_inserted += 1
+                            # Context manager commits automatically
+                            inserted_count += batch_inserted
+                            break  # Success - exit retry loop
+                        finally:
+                            cursor.close()
+                except Exception as e:
+                    if attempt < max_retries - 1:
+                        print(f"    Warning: Batch {batch_num} failed (attempt {attempt + 1}/{max_retries}), retrying...")
+                        continue  # Retry with fresh connection
+                    else:
+                        # Last attempt failed - log and continue to next batch
+                        print(f"    Error: Batch {batch_num} failed after {max_retries} attempts: {e}")
+                        break  # Move to next batch
+
+            # Progress logging for large datasets
+            if total_batches > 1 and batch_num % 10 == 0:
+                print(f"    Progress: {batch_end}/{len(applications)} records processed ({batch_num}/{total_batches} batches)")
+
+        return inserted_count
+
+    def load_warn_notices(
+        self,
+        notices: List[Dict],
+        source_file: Optional[str] = None
+    ) -> int:
+        """
+        Load WARN Act layoff notices into raw.warn_notices.
+
+        Args:
+            notices: List of raw notice dictionaries from Texas ODP
+            source_file: Optional source file identifier for tracking
+
+        Returns:
+            Number of records inserted (excluding duplicates)
+        """
+        if not notices:
+            return 0
+
+        inserted_count = 0
+        batch_size = 50  # Smaller batches - each batch gets its own connection
+
+        # Convert date strings to DATE format
+        def parse_date(date_str):
+            if not date_str:
+                return None
+            if isinstance(date_str, datetime):
+                return date_str.date()
+            try:
+                return datetime.strptime(str(date_str)[:10], "%Y-%m-%d").date()
+            except (ValueError, TypeError):
+                return None
+
+        # Build INSERT query with ON CONFLICT (composite PK)
+        insert_query = """
+            INSERT INTO raw.warn_notices (
+                notice_date, job_site_name, county_name,
+                city_name, wda_name,
+                total_layoff_number, layoff_date,
+                loaded_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s
+            )
+            ON CONFLICT (notice_date, job_site_name, county_name)
+            DO NOTHING
+        """
+
+        # Process in batches to avoid connection timeouts
+        total_batches = (len(notices) + batch_size - 1) // batch_size
+        for batch_num, batch_start in enumerate(range(0, len(notices), batch_size), 1):
+            batch_end = min(batch_start + batch_size, len(notices))
+            batch = notices[batch_start:batch_end]
+
+            # Prepare batch parameters
+            batch_params = []
+            for notice in batch:
+                # Extract fields (handle field name variations)
+                total_layoff = notice.get("total_layoff_number")
+                if total_layoff:
+                    try:
+                        total_layoff = int(total_layoff)
+                    except (ValueError, TypeError):
+                        total_layoff = None
+
+                batch_params.append((
+                    parse_date(notice.get("notice_date")),
+                    notice.get("job_site_name"),
+                    notice.get("county_name"),
+                    notice.get("city_name"),
+                    notice.get("wda_name"),
+                    total_layoff,
+                    parse_date(notice.get("layoff_date")),
+                    datetime.now(),
+                ))
+
+            # Insert batch - each batch gets its own connection
+            batch_inserted = 0
+            max_retries = 3
+
+            for attempt in range(max_retries):
+                try:
+                    with db.get_connection() as conn:
+                        cursor = conn.cursor()
+                        try:
+                            for params in batch_params:
+                                cursor.execute(insert_query, params, prepare=False)
+                                if cursor.rowcount > 0:
+                                    batch_inserted += 1
+                            # Context manager commits automatically
+                            inserted_count += batch_inserted
+                            break  # Success - exit retry loop
+                        finally:
+                            cursor.close()
+                except Exception as e:
+                    if attempt < max_retries - 1:
+                        print(f"    Warning: Batch {batch_num} failed (attempt {attempt + 1}/{max_retries}), retrying...")
+                        continue  # Retry with fresh connection
+                    else:
+                        # Last attempt failed - log and continue to next batch
+                        print(f"    Error: Batch {batch_num} failed after {max_retries} attempts: {e}")
+                        break  # Move to next batch
+
+            # Progress logging for large datasets
+            if total_batches > 1 and batch_num % 10 == 0:
+                print(f"    Progress: {batch_end}/{len(notices)} records processed ({batch_num}/{total_batches} batches)")
+
+        return inserted_count

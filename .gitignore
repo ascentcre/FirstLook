@@ -77,3 +77,19 @@ dmypy.json
 # OS
 Thumbs.db
 .DS_Store
+
+# Windows reserved names
+nul
+NUL
+
+# Local configuration
+.claude/settings.local.json
+
+# Generated exports and reports
+exports/
+*.csv
+*.xlsx
+~$*.xlsx
+
+# Analysis and temporary scripts
+analysis/

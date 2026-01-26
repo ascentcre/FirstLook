@@ -42,6 +42,9 @@ class TexasOpenDataClient:
         self.beverage_endpoint = settings.BEVERAGE_ENDPOINT
         self.franchise_tax_endpoint = settings.FRANCHISE_TAX_ENDPOINT
         self.veteran_business_endpoint = settings.VETERAN_BUSINESS_ENDPOINT
+        self.tdlr_licenses_endpoint = settings.TDLR_LICENSES_ENDPOINT
+        self.tabc_pending_endpoint = settings.TABC_PENDING_ENDPOINT
+        self.warn_notices_endpoint = settings.WARN_NOTICES_ENDPOINT
 
     def _build_headers(self) -> dict:
         """Build request headers. X-App-Token preferred for production over user auth."""
@@ -932,3 +935,263 @@ class TexasOpenDataClient:
 
         print(f"OK Found {len(normalized)} veteran business records")
         return normalized
+
+    def fetch_tdlr_licenses(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        status_filter: str = "Active",
+        license_types: Optional[List[str]] = None,
+        page_size: int = DEFAULT_PAGE_SIZE
+    ) -> List[Dict]:
+        """
+        Fetch TDLR (Texas Department of Licensing & Regulation) licenses.
+        Includes salons, barber shops, vehicle dealers, etc.
+
+        Args:
+            start_date: Filter by license_expiration_date >= start_date (YYYY-MM-DD)
+            end_date: Filter by license_expiration_date <= end_date (YYYY-MM-DD)
+            status_filter: License status (default: "Active")
+            license_types: List of license types to fetch (e.g., ["Barber Shop", "Cosmetology Salon"])
+            page_size: Records per page (default: 1000)
+
+        Returns:
+            List of TDLR license records with normalized field names
+        """
+        print("=" * 70)
+        print(f"Fetching TDLR Licenses from Texas ODP")
+        print(f"Date range: {start_date or 'N/A'} to {end_date or 'N/A'}")
+        print(f"Status filter: {status_filter}")
+        if license_types:
+            print(f"License types: {', '.join(license_types)}")
+        print("=" * 70)
+
+        # Build SODA 3 query
+        query_url = self._resource_url_to_query_url(self.tdlr_licenses_endpoint)
+
+        # Build SoQL WHERE clause
+        where_clauses = []
+        if start_date:
+            where_clauses.append(f"`license_expiration_date` >= '{start_date}T00:00:00.000'")
+        if end_date:
+            where_clauses.append(f"`license_expiration_date` <= '{end_date}T23:59:59.999'")
+        if status_filter:
+            where_clauses.append(f"`license_status` = '{status_filter}'")
+        if license_types:
+            types_str = "', '".join(license_types)
+            where_clauses.append(f"`license_type` IN ('{types_str}')")
+
+        soql = "SELECT *"
+        if where_clauses:
+            soql += " WHERE " + " AND ".join(where_clauses)
+
+        print(f"SoQL: {soql}")
+        print()
+
+        # Try SODA 3 first
+        data = []
+        try:
+            print("Attempting SODA 3 paginated fetch...")
+            for row in self._fetch_paginated_soda3(
+                query_url,
+                soql,
+                page_size=page_size,
+                include_system=True  # Include :id field for deduplication
+            ):
+                data.append(row)
+            print(f"OK SODA 3 success: Fetched {len(data)} records")
+        except Exception as soda3_error:
+            print(f"WARN SODA 3 failed: {soda3_error}")
+            print("Falling back to SODA 2...")
+
+            # SODA 2 fallback with pagination
+            params = {}
+            where_parts = []
+            if start_date:
+                where_parts.append(f"license_expiration_date >= '{start_date}T00:00:00.000'")
+            if end_date:
+                where_parts.append(f"license_expiration_date <= '{end_date}T23:59:59.999'")
+            if status_filter:
+                where_parts.append(f"license_status = '{status_filter}'")
+
+            if where_parts:
+                params["$where"] = " AND ".join(where_parts)
+
+            data = self._soda2_fallback(
+                self.tdlr_licenses_endpoint,
+                params,
+                timeout=120,
+                paginate=True  # Enable pagination to fetch all records
+            )
+
+            print(f"OK SODA 2 paginated fetch complete: {len(data)} records")
+
+        # Normalize field names to lowercase with underscores
+        normalized = []
+        for record in data:
+            # Extract Socrata :id for deduplication
+            socrata_id = record.get(":id") or record.get("id")
+
+            normalized.append({
+                "socrata_id": socrata_id,
+                "license_number": record.get("license_number"),
+                "license_type": record.get("license_type"),
+                "license_expiration_date": record.get("license_expiration_date"),
+                "business_name": record.get("business_name"),
+                "business_address": record.get("business_address"),
+                "business_city": record.get("business_city"),
+                "business_zip": record.get("business_zip") or record.get("business_zip_code"),
+                "business_county": record.get("business_county"),
+                "license_status": record.get("license_status"),
+                # Note: TDLR data may not have taxpayer_number directly
+                # May need to match by business_name or other fields
+                "taxpayer_number": record.get("taxpayer_number") or record.get("taxid"),
+            })
+
+        print(f"OK Found {len(normalized)} TDLR license records")
+        return normalized
+
+    def fetch_tabc_pending_applications(
+        self,
+        days_back: int = 90,
+        counties: Optional[List[str]] = None,
+        *,
+        timeout: Optional[int] = None,
+        page_size: int = DEFAULT_PAGE_SIZE,
+    ) -> List[Dict]:
+        """
+        Fetch TABC pending license applications from Texas ODP.
+        These represent businesses actively planning to open (60-180 day lead time).
+        Uses SODA 3 /query (POST, SoQL, pagination) when available; falls back to SODA 2 GET.
+
+        Args:
+            days_back: Number of days to look back for application submissions
+            counties: List of counties to filter (default: from settings)
+            timeout: Query timeout in seconds (default 600 for SODA 3)
+            page_size: Rows per page for pagination (default 1000)
+
+        Returns:
+            List of application dictionaries
+        """
+        if counties is None:
+            counties = settings.TARGET_COUNTIES
+        start_date = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
+
+        # Build WHERE clause (county field is 'county', not code-based)
+        where_parts = [f"submission_date >= '{start_date}'"]
+        if counties:
+            county_list = "', '".join(counties)
+            where_parts.append(f"county IN ('{county_list}')")
+        # Filter for active/pending applications (simplified to avoid encoding issues)
+        # Note: Removed complex status filter due to API encoding issues with special characters
+        where_clause = " AND ".join(where_parts)
+
+        soql = f"SELECT * WHERE {where_clause} ORDER BY submission_date DESC"
+        query_url = self._resource_url_to_query_url(self.tabc_pending_endpoint)
+        _timeout = timeout if timeout is not None else DEFAULT_QUERY_TIMEOUT
+
+        print(f"Fetching TABC pending applications from {start_date}...")
+        print(f"Counties: {', '.join(counties)}")
+
+        try:
+            data = list(
+                self._fetch_paginated_soda3(
+                    query_url,
+                    soql,
+                    page_size=page_size,
+                    timeout=_timeout,
+                    include_system=True,
+                    include_synthetic=False,
+                    ordering_specifier="total",
+                )
+            )
+            # Check if SODA 3 returned :id field
+            if data and (":id" not in data[0] and "id" not in data[0]):
+                print("SODA 3 succeeded but missing :id field, falling back to SODA 2 GET")
+                raise ValueError("SODA 3 response missing system fields")
+        except (requests.HTTPError, requests.Timeout, requests.RequestException, ValueError) as e:
+            if not isinstance(e, ValueError):
+                print(f"SODA 3 /query unavailable ({e!r}), falling back to SODA 2 GET")
+            data = self._soda2_fallback(
+                self.tabc_pending_endpoint,
+                {
+                    "$where": where_clause,
+                    "$limit": 50000,
+                    "$order": "submission_date DESC",
+                },
+                timeout=min(_timeout, 120),
+            )
+
+        print(f"OK Found {len(data)} TABC pending applications")
+        return data
+
+    def fetch_warn_notices(
+        self,
+        start_date: str,
+        end_date: str,
+        counties: Optional[List[str]] = None,
+        *,
+        timeout: Optional[int] = None,
+        page_size: int = DEFAULT_PAGE_SIZE,
+    ) -> List[Dict]:
+        """
+        Fetch WARN Act layoff notices from Texas ODP.
+        These represent potential distress signals and sublease opportunities.
+        Uses SODA 3 /query (POST, SoQL, pagination) when available; falls back to SODA 2 GET.
+
+        Args:
+            start_date: Start date in YYYY-MM-DD format
+            end_date: End date in YYYY-MM-DD format
+            counties: List of counties to filter (default: from settings)
+            timeout: Query timeout in seconds (default 600 for SODA 3)
+            page_size: Rows per page for pagination (default 1000)
+
+        Returns:
+            List of WARN notice dictionaries
+        """
+        if counties is None:
+            counties = settings.TARGET_COUNTIES
+
+        # Build WHERE clause (county field is 'county_name', not code-based)
+        where_parts = [
+            f"notice_date >= '{start_date}'",
+            f"notice_date <= '{end_date}'"
+        ]
+        if counties:
+            county_list = "', '".join(counties)
+            where_parts.append(f"county_name IN ('{county_list}')")
+        where_clause = " AND ".join(where_parts)
+
+        soql = f"SELECT * WHERE {where_clause} ORDER BY notice_date DESC"
+        query_url = self._resource_url_to_query_url(self.warn_notices_endpoint)
+        _timeout = timeout if timeout is not None else DEFAULT_QUERY_TIMEOUT
+
+        print(f"Fetching WARN notices from {start_date} to {end_date}...")
+        print(f"Counties: {', '.join(counties)}")
+
+        try:
+            data = list(
+                self._fetch_paginated_soda3(
+                    query_url,
+                    soql,
+                    page_size=page_size,
+                    timeout=_timeout,
+                    include_system=True,
+                    include_synthetic=False,
+                    ordering_specifier="total",
+                )
+            )
+        except (requests.HTTPError, requests.Timeout, requests.RequestException) as e:
+            print(f"SODA 3 /query unavailable ({e!r}), falling back to SODA 2 GET")
+            data = self._soda2_fallback(
+                self.warn_notices_endpoint,
+                {
+                    "$where": where_clause,
+                    "$limit": 50000,
+                    "$order": "notice_date DESC",
+                },
+                timeout=min(_timeout, 120),
+            )
+
+        print(f"OK Found {len(data)} WARN notices")
+        return data

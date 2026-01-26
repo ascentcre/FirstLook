@@ -9,18 +9,23 @@ logger = logging.getLogger(__name__)
 
 class LeadScorer:
     @staticmethod
-    def calculate_score(permit: Dict, beverage_revenue: Optional[float] = None) -> int:
+    def calculate_score(
+        permit: Dict,
+        beverage_revenue: Optional[float] = None,
+        market_heat: Optional[int] = None
+    ) -> int:
         """
         Calculate lead score (0-100)
         Args:
             permit: Sales tax permit data
             beverage_revenue: Monthly beverage revenue if available
+            market_heat: Market heat score (0-100) from economic signals
         Returns:
             Lead score (0-100)
         """
         score = 0
 
-        # Time Urgency (30 pts max)
+        # Time Urgency (25 pts max)
         # Golden window is 30-90 days before opening
         # Score decreases as we get further from opening date
         # Past-due permits get penalty points
@@ -34,20 +39,20 @@ class LeadScorer:
 
                 if days_until < 0:
                     # Overdue/past opening date - apply penalty
-                    # Up to -15 points for very stale leads (45+ days overdue)
-                    penalty = max(-15, days_until / 3)
+                    # Up to -12 points for very stale leads (45+ days overdue)
+                    penalty = max(-12, days_until / 3.75)
                     score += int(penalty)
                 elif days_until <= 30:
-                    # Very close to opening - highest urgency (25-30 pts)
-                    time_score = 30 - (days_until / 3)
+                    # Very close to opening - highest urgency (20-25 pts)
+                    time_score = 25 - (days_until / 3.6)
                     score += int(time_score)
                 elif days_until <= 90:
-                    # Golden window - high urgency (15-25 pts)
-                    time_score = 30 - (days_until / 3)
+                    # Golden window - high urgency (12-20 pts)
+                    time_score = 25 - (days_until / 3.6)
                     score += int(time_score)
                 else:
-                    # Far future - lower urgency (0-15 pts)
-                    time_score = max(0, 30 - (days_until / 3))
+                    # Far future - lower urgency (0-12 pts)
+                    time_score = max(0, 25 - (days_until / 3.6))
                     score += int(time_score)
 
             except (ValueError, AttributeError, TypeError) as e:
@@ -65,10 +70,16 @@ class LeadScorer:
         else:
             score += 5
 
-        # Revenue Potential (20 pts) - if beverage data available
+        # Revenue Potential (15 pts) - if beverage data available
         if beverage_revenue:
-            revenue_score = min(beverage_revenue / 10000, 1) * 20
+            revenue_score = min(beverage_revenue / 10000, 1) * 15
             score += int(revenue_score)
+
+        # Market Heat Score (15 pts) - economic opportunity signals
+        if market_heat is not None:
+            # Normalize market_heat (0-100) to 0-15 points
+            market_score = (market_heat / 100) * 15
+            score += int(market_score)
 
         # Tenant Status (15 pts)
         is_tenant = permit.get("is_tenant")
